@@ -29,6 +29,104 @@ class PIResult:
     p_term: float
     i_term: float
     error: float
+    mode: str = "normal"
+
+
+class DeadbandPIController:
+    """
+    Slow indoor PI controller with comfort deadband.
+
+    Within [comfort_floor, comfort_ceiling]:
+      - P-term is completely disabled (p_term = 0.0) so the controller does
+        not react to or fight the 24h price-driven temperature swings.
+      - I-term uses a very slow gain (ki_slow) to correct only long-term seasonal
+        drift and wood stove / solar residual heat over multi-day periods.
+
+    Outside the deadband:
+      - Aggressive proportional and integral action kicks in to rescue comfort
+        if the temperature drops below comfort_floor or rises above comfort_ceiling.
+    """
+
+    def __init__(
+        self,
+        kp_rescue: float = 3.0,
+        ki_slow: float = 0.002,
+        ki_rescue: float = 0.02,
+        integral_clamp: float = 6.0,
+        output_clamp: float = 12.0,
+    ) -> None:
+        self.kp_rescue: float = kp_rescue
+        self.ki_slow: float = ki_slow
+        self.ki_rescue: float = ki_rescue
+        self.integral_clamp: float = integral_clamp
+        self.output_clamp: float = output_clamp
+
+        self._integral: float = 0.0
+        self._last_time: Optional[datetime] = None
+
+    def reset(self, now: Optional[datetime] = None) -> None:
+        """Reset integrator state."""
+        self._integral = 0.0
+        self._last_time = now
+        _LOGGER.debug("DeadbandPIController reset")
+
+    def compute(
+        self,
+        indoor_temp: float,
+        target_temp: float,
+        comfort_floor: float,
+        comfort_ceiling: float,
+        now: datetime,
+    ) -> PIResult:
+        if self._last_time is None:
+            dt_minutes = 1.0
+        else:
+            dt_seconds = (now - self._last_time).total_seconds()
+            dt_minutes = max(0.01, min(dt_seconds / 60.0, 120.0))
+        self._last_time = now
+
+        if indoor_temp < comfort_floor:
+            # Below comfort floor: aggressive heat rescue
+            error = comfort_floor - indoor_temp
+            p_term = self.kp_rescue * error
+            self._integral += self.ki_rescue * error * dt_minutes
+            mode = "rescue_cold"
+        elif indoor_temp > comfort_ceiling:
+            # Above comfort ceiling (e.g. wood stove or solar heat): aggressive curtailment
+            error = comfort_ceiling - indoor_temp
+            p_term = self.kp_rescue * error
+            self._integral += self.ki_rescue * error * dt_minutes
+            mode = "curtail_hot"
+        else:
+            # Inside comfort deadband: P is zero to let price delta steer freely
+            p_term = 0.0
+            error = target_temp - indoor_temp
+            self._integral += self.ki_slow * error * dt_minutes
+            mode = "deadband_quiet"
+
+        self._integral = max(-self.integral_clamp, min(self.integral_clamp, self._integral))
+        raw_output = p_term + self._integral
+        clamped_output = max(-self.output_clamp, min(self.output_clamp, raw_output))
+
+        _LOGGER.debug(
+            "DeadbandPI: indoor=%.2f (floor=%.1f, ceil=%.1f) mode=%s error=%.2f P=%.2f I=%.2f -> delta=%.2f",
+            indoor_temp,
+            comfort_floor,
+            comfort_ceiling,
+            mode,
+            error,
+            p_term,
+            self._integral,
+            clamped_output,
+        )
+
+        return PIResult(
+            offset=clamped_output,
+            p_term=p_term,
+            i_term=self._integral,
+            error=error,
+            mode=mode,
+        )
 
 
 class PIController:

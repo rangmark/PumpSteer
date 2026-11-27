@@ -20,7 +20,9 @@ from homeassistant.helpers.typing import StateType
 from .thermal_model import ThermalModel
 
 from .const import SAVINGS_KWH_OPTION
-from .control import PIController
+from .control import DeadbandPIController, PIController
+from .forecast_delta import ForecastDeltaController
+from .price_delta import PriceDeltaController, PriceSlot
 from .electricity_price import (
     PRICE_EXPENSIVE,
     PRICE_NORMAL,
@@ -42,7 +44,11 @@ from .settings import (
     BRAKE_HOLD_MINUTES,
     COMFORT_FLOOR_BY_AGGRESSIVENESS,
     DEFAULT_AGGRESSIVENESS,
+    DEFAULT_COMFORT_CEILING_DELTA_C,
+    DEFAULT_FORECAST_DELTA_GAIN,
     DEFAULT_HOUSE_INERTIA,
+    DEFAULT_MAX_FORECAST_DELTA_C,
+    DEFAULT_MAX_PRICE_DELTA_C,
     DEFAULT_SUMMER_THRESHOLD,
     DEFAULT_TARGET_TEMP,
     HOLIDAY_TEMP,
@@ -65,6 +71,7 @@ from .settings import (
     RAMP_MIN_MINUTES,
     RAMP_SCALE,
     STARTUP_REPORT_GRACE_MINUTES,
+    USE_THREE_DELTAS_CONTROL,
 )
 from .utils import (
     compute_price_slot_index,
@@ -157,6 +164,14 @@ class PumpSteerSensor(RestoreEntity):
 
         self._pi = PIController()
         self._pi_precool_paused: bool = False
+        self._price_delta_ctrl = PriceDeltaController(
+            max_delta_c=DEFAULT_MAX_PRICE_DELTA_C
+        )
+        self._forecast_delta_ctrl = ForecastDeltaController(
+            gain=DEFAULT_FORECAST_DELTA_GAIN,
+            max_delta_c=DEFAULT_MAX_FORECAST_DELTA_C,
+        )
+        self._deadband_pi_ctrl = DeadbandPIController()
         self._thermal_model = ThermalModel()
         # Thermal Learning is observational and cannot change control output.
         self._thermal_learning_active: bool = False
@@ -1183,6 +1198,122 @@ class PumpSteerSensor(RestoreEntity):
             self._update_in_progress = False
             async_dispatcher_send(self.hass, self._input_temperature_signal)
 
+    async def _update_three_deltas(
+        self,
+        indoor: float,
+        target: float,
+        outdoor: float,
+        current_cat: str,
+        aggressiveness: int,
+        comfort_floor: float,
+        forecast_temps: List[float],
+        now: datetime,
+        cfg: Dict[str, Any],
+        holiday: bool,
+    ) -> None:
+        """Run the 3-Delta control architecture.
+
+        Delta 1: Inverted price delta (zero-sum degree hours over horizon).
+        Delta 2: Weather forecast trend delta (preheat before drops, precool before rises).
+        Delta 3: Slow indoor PI controller with comfort deadband.
+        """
+        # 1. Delta 1: Price Delta
+        max_price_delta = float(
+            cfg.get("max_price_delta_c", DEFAULT_MAX_PRICE_DELTA_C)
+        )
+        # Aggressiveness (1-5) scales max delta (level 3 = 100%, 1 = 33%, 5 = 167%)
+        price_scale = (aggressiveness / 3.0) * max_price_delta
+        self._price_delta_ctrl.max_delta_c = price_scale
+
+        # Convert _price_plan slots into PriceSlot objects
+        if self._price_plan:
+            slots = [
+                PriceSlot(
+                    start=datetime.fromisoformat(p["start"]),
+                    price=float(p["price"]),
+                )
+                for p in self._price_plan
+                if "start" in p and "price" in p
+            ]
+            self._price_delta_ctrl.update_schedule(slots, now)
+
+        p_res = self._price_delta_ctrl.get_delta(
+            now, current_price=self._current_price
+        )
+        d_price = p_res.delta_c
+
+        # 2. Delta 2: Weather Forecast Delta
+        f_res = self._forecast_delta_ctrl.compute(
+            current_outdoor=outdoor,
+            forecast_temps=forecast_temps,
+        )
+        d_forecast = f_res.delta_c
+
+        # 3. Delta 3: Deadband Indoor PI
+        comfort_ceiling_delta = float(
+            cfg.get("comfort_ceiling_delta_c", DEFAULT_COMFORT_CEILING_DELTA_C)
+        )
+        comfort_ceiling = target + comfort_ceiling_delta
+
+        pi_res = self._deadband_pi_ctrl.compute(
+            indoor_temp=indoor,
+            target_temp=target,
+            comfort_floor=comfort_floor,
+            comfort_ceiling=comfort_ceiling,
+            now=now,
+        )
+        d_pi = pi_res.offset
+
+        # 4. Total Combined Demand & Fake Outdoor Calculation
+        d_total = d_price + d_forecast + d_pi
+        fake_temp = max(MIN_FAKE_TEMP, min(MAX_FAKE_TEMP, outdoor - d_total))
+
+        # 5. Operating Mode for Home Assistant Dashboard / Lovelace
+        if holiday:
+            mode = MODE_HOLIDAY
+        elif pi_res.mode == "rescue_cold":
+            mode = MODE_PREHEAT  # Rescue boost
+        elif pi_res.mode == "curtail_hot":
+            mode = MODE_BRAKING  # Curtail brake
+        elif d_price >= 0.25:
+            mode = MODE_PREHEAT  # Cheap price boost
+        elif d_price <= -0.25:
+            mode = MODE_BRAKING  # Expensive price brake
+        else:
+            mode = MODE_PI  # Regulating / normal
+
+        await self._set_state(
+            fake_temp,
+            mode,
+            {
+                **self._base_attrs(
+                    indoor,
+                    target,
+                    outdoor,
+                    current_cat,
+                    aggressiveness,
+                    heating_demand_c=d_total,
+                ),
+                "delta_price_c": d_price,
+                "delta_forecast_c": d_forecast,
+                "delta_pi_c": round(d_pi, 2),
+                "delta_total_c": round(d_total, 2),
+                "pi_mode": pi_res.mode,
+                "comfort_floor_c": round(comfort_floor, 2),
+                "comfort_ceiling_c": round(comfort_ceiling, 2),
+                "price_avg": p_res.p_avg,
+                "price_min": p_res.p_min,
+                "price_max": p_res.p_max,
+                "savings_potential_pct": round(
+                    p_res.savings_potential * 100, 1
+                ),
+                "horizon_hours": p_res.horizon_hours,
+                "net_degree_hours": p_res.net_horizon_degree_hours,
+                "price_schedule": self._price_delta_ctrl.schedule_plan,
+            },
+            now,
+        )
+
     async def _do_update(self) -> None:
         """Run the main control state machine."""
         now = dt_util.now()
@@ -1435,6 +1566,22 @@ class PumpSteerSensor(RestoreEntity):
             return
 
         self._prev_aggressiveness = aggressiveness
+
+        # === 3-DELTA CONTROL ARCHITECTURE ===
+        if USE_THREE_DELTAS_CONTROL:
+            await self._update_three_deltas(
+                indoor=indoor,
+                target=target,
+                outdoor=outdoor,
+                current_cat=current_cat,
+                aggressiveness=aggressiveness,
+                comfort_floor=comfort_floor,
+                forecast_temps=forecast_temps,
+                now=now,
+                cfg=cfg,
+                holiday=holiday,
+            )
+            return
 
         # 4. Braking during expensive period.
         if current_cat == PRICE_EXPENSIVE:

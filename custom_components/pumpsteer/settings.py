@@ -122,6 +122,13 @@ BRAKE_HOLD_MINUTES: Final[float] = 30.0
 #   This may be useful in climates where cold weather is the default assumption.
 PREHEAT_ON_MISSING_FORECAST: Final[bool] = False
 
+# === THREE-DELTA CONTROL ARCHITECTURE ===
+USE_THREE_DELTAS_CONTROL: Final[bool] = True
+DEFAULT_MAX_PRICE_DELTA_C: Final[float] = 2.0
+DEFAULT_COMFORT_CEILING_DELTA_C: Final[float] = 1.5
+DEFAULT_FORECAST_DELTA_GAIN: Final[float] = 0.25
+DEFAULT_MAX_FORECAST_DELTA_C: Final[float] = 1.5
+
 # === DEFAULTS ===
 DEFAULT_SUMMER_THRESHOLD: Final[float] = 18.0
 DEFAULT_AGGRESSIVENESS: Final[float] = 3.0
