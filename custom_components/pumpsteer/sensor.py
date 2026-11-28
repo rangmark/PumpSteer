@@ -51,8 +51,10 @@ from .settings import (
     DEFAULT_MAX_PRICE_DELTA_C,
     DEFAULT_SUMMER_THRESHOLD,
     DEFAULT_TARGET_TEMP,
+    FORECAST_LOOKAHEAD_HOURS,
     HOLIDAY_TEMP,
     MAX_FAKE_TEMP,
+    MAX_HORIZON_HOURS,
     MIN_FAKE_TEMP,
     PEAK_FILTER_MIN_DURATION_MINUTES,
     PID_INTEGRAL_CLAMP,
@@ -60,12 +62,18 @@ from .settings import (
     PID_KI,
     PID_KP,
     PID_OUTPUT_CLAMP,
+    PI_DEADBAND_INTEGRAL_CLAMP,
+    PI_DEADBAND_KI_RESCUE,
+    PI_DEADBAND_KI_SLOW,
+    PI_DEADBAND_KP_RESCUE,
+    PI_DEADBAND_OUTPUT_CLAMP,
     PRECOOL_LOOKAHEAD,
     PRECOOL_MARGIN,
     PREHEAT_BOOST_C,
     PREHEAT_HEADROOM_BY_AGGRESSIVENESS,
     PREHEAT_ON_MISSING_FORECAST,
     PRICE_LOOKAHEAD_HOURS,
+    PRICE_SPREAD_GATE_THRESHOLD,
     RAMP_OUT_FACTOR,
     RAMP_MAX_MINUTES,
     RAMP_MIN_MINUTES,
@@ -165,13 +173,22 @@ class PumpSteerSensor(RestoreEntity):
         self._pi = PIController()
         self._pi_precool_paused: bool = False
         self._price_delta_ctrl = PriceDeltaController(
-            max_delta_c=DEFAULT_MAX_PRICE_DELTA_C
+            max_delta_c=DEFAULT_MAX_PRICE_DELTA_C,
+            max_horizon_hours=MAX_HORIZON_HOURS,
+            spread_gate_threshold=PRICE_SPREAD_GATE_THRESHOLD,
         )
         self._forecast_delta_ctrl = ForecastDeltaController(
             gain=DEFAULT_FORECAST_DELTA_GAIN,
             max_delta_c=DEFAULT_MAX_FORECAST_DELTA_C,
+            lookahead_hours=FORECAST_LOOKAHEAD_HOURS,
         )
-        self._deadband_pi_ctrl = DeadbandPIController()
+        self._deadband_pi_ctrl = DeadbandPIController(
+            kp_rescue=PI_DEADBAND_KP_RESCUE,
+            ki_slow=PI_DEADBAND_KI_SLOW,
+            ki_rescue=PI_DEADBAND_KI_RESCUE,
+            integral_clamp=PI_DEADBAND_INTEGRAL_CLAMP,
+            output_clamp=PI_DEADBAND_OUTPUT_CLAMP,
+        )
         self._thermal_model = ThermalModel()
         # Thermal Learning is observational and cannot change control output.
         self._thermal_learning_active: bool = False
@@ -1252,7 +1269,18 @@ class PumpSteerSensor(RestoreEntity):
                 for p in self._price_plan
                 if "start" in p and "price" in p
             ]
-            self._price_delta_ctrl.update_schedule(slots, now)
+            new_plan = self._price_delta_ctrl.update_schedule(slots, now)
+            if new_plan:
+                log_event(
+                    "PRICE_PLAN_BUILT",
+                    slots=len(self._price_delta_ctrl.schedule_plan),
+                    hours=self._price_delta_ctrl._stats["horizon_hours"],
+                    avg=self._price_delta_ctrl._stats["p_avg"],
+                    spread_pct=round(
+                        self._price_delta_ctrl._stats["savings_potential"] * 100, 1
+                    ),
+                    net_dh=self._price_delta_ctrl._stats["net_degree_hours"],
+                )
 
         p_res = self._price_delta_ctrl.get_delta(
             now, current_price=self._current_price

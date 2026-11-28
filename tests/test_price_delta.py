@@ -116,6 +116,33 @@ class TestPriceDeltaController(unittest.TestCase):
         res_peak = self.controller.get_delta(datetime(2026, 11, 17, 17, 15, tzinfo=timezone.utc))
         self.assertLess(res_peak.delta_c, -0.4)
 
+    def test_negative_prices_clamped_to_100_percent(self):
+        # Negative prices e.g. -0.50 to +1.00 SEK: spread = 1.50, sigma unconstrained = 1.50
+        # Clamped sigma must be 1.0
+        base_time = datetime(2026, 11, 16, 0, 0, tzinfo=timezone.utc)
+        slots = [
+            PriceSlot(start=base_time, price=-0.50),
+            PriceSlot(start=base_time + timedelta(hours=1), price=1.00),
+        ]
+        self.controller.update_schedule(slots, now=base_time)
+        res = self.controller.get_delta(base_time)
+        self.assertAlmostEqual(res.savings_potential, 1.0)
+        # Max delta should not exceed max_delta_c (2.0)
+        self.assertLessEqual(abs(res.delta_c), 2.0)
+
+    def test_spread_gate_dampens_flat_days(self):
+        # Very flat day: prices between 0.10 and 0.20 SEK (spread = 0.10 SEK, < 0.50 threshold)
+        base_time = datetime(2026, 11, 16, 0, 0, tzinfo=timezone.utc)
+        slots = [
+            PriceSlot(start=base_time, price=0.10),
+            PriceSlot(start=base_time + timedelta(hours=1), price=0.20),
+        ]
+        self.controller.update_schedule(slots, now=base_time)
+        res = self.controller.get_delta(base_time)
+        # Without spread gate: sigma = 50%, delta = 1.0C.
+        # With spread gate: spread_gate = 0.10 / 0.50 = 0.20, f_vol = 0.50 * 0.20 = 0.10 -> delta = 0.20C
+        self.assertLessEqual(abs(res.delta_c), 0.25)
+
 
 if __name__ == "__main__":
     unittest.main()

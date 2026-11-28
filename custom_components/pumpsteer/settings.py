@@ -122,13 +122,6 @@ BRAKE_HOLD_MINUTES: Final[float] = 30.0
 #   This may be useful in climates where cold weather is the default assumption.
 PREHEAT_ON_MISSING_FORECAST: Final[bool] = False
 
-# === THREE-DELTA CONTROL ARCHITECTURE ===
-USE_THREE_DELTAS_CONTROL: Final[bool] = True
-DEFAULT_MAX_PRICE_DELTA_C: Final[float] = 2.0
-DEFAULT_COMFORT_CEILING_DELTA_C: Final[float] = 1.5
-DEFAULT_FORECAST_DELTA_GAIN: Final[float] = 0.25
-DEFAULT_MAX_FORECAST_DELTA_C: Final[float] = 1.5
-
 # === DEFAULTS ===
 DEFAULT_SUMMER_THRESHOLD: Final[float] = 18.0
 DEFAULT_AGGRESSIVENESS: Final[float] = 3.0
@@ -180,3 +173,35 @@ def validate_core_settings() -> None:
 
 validate_core_settings()
 _LOGGER.debug("PumpSteer settings loaded (version %s)", PUMPSTEER_VERSION)
+
+
+# ==============================================================================
+# THREE-DELTA ARCHITECTURE SETTINGS
+# ==============================================================================
+# The constants above are the legacy/baseline settings used by upstream PumpSteer
+# (discrete state machine: P30/P80 classification, ramp-in/out timers, preheat headroom, etc.).
+#
+# When USE_THREE_DELTAS_CONTROL is True, the 3-delta control architecture is active:
+#   ΔT_total = ΔT_price + ΔT_forecast + ΔT_pi
+#
+# Feature toggle:
+USE_THREE_DELTAS_CONTROL: Final[bool] = True
+
+# --- Delta 1: Inverted Price Delta (Zero-sum degree hours over rolling horizon) ---
+DEFAULT_MAX_PRICE_DELTA_C: Final[float] = 2.0  # Max ±°C swing commanded by electricity price
+MAX_HORIZON_HOURS: Final[int] = 36             # Rolling horizon (remaining today + tomorrow)
+PRICE_SPREAD_GATE_THRESHOLD: Final[float] = 0.50 # Min SEK/kWh price spread for full swing (dampens flat days)
+
+# --- Delta 2: Weather Forecast Delta (Preheat before drops, precool before rises) ---
+DEFAULT_FORECAST_DELTA_GAIN: Final[float] = 0.25 # °C delta per °C outdoor temperature gradient
+DEFAULT_MAX_FORECAST_DELTA_C: Final[float] = 1.5 # Max ±°C offset from weather trend
+FORECAST_LOOKAHEAD_HOURS: Final[int] = 12       # Lookahead window for weather gradient
+
+# --- Delta 3: Deadband Indoor PI Controller ---
+DEFAULT_COMFORT_CEILING_DELTA_C: Final[float] = 1.5  # Allowed rise above target before curtailment (target + ceiling)
+PI_DEADBAND_KP_RESCUE: Final[float] = 3.0           # Proportional gain when outside comfort boundaries
+PI_DEADBAND_KI_SLOW: Final[float] = 0.002           # Very slow integral gain inside deadband (allows price swings)
+PI_DEADBAND_KI_RESCUE: Final[float] = 0.02          # Fast integral gain when comfort boundary is breached
+PI_DEADBAND_INTEGRAL_CLAMP: Final[float] = 6.0      # Anti-windup integral clamp (°C)
+PI_DEADBAND_OUTPUT_CLAMP: Final[float] = 12.0       # Max total PI offset clamp (°C)
+

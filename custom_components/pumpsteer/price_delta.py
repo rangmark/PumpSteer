@@ -49,15 +49,22 @@ class PriceDeltaResult:
 class PriceDeltaController:
     """Manages the inverted price curve and rolling planning horizon."""
 
-    def __init__(self, max_delta_c: float = 2.0, max_horizon_hours: int = 36) -> None:
+    def __init__(
+        self,
+        max_delta_c: float = 2.0,
+        max_horizon_hours: int = 36,
+        spread_gate_threshold: float = 0.50,
+    ) -> None:
         """
         Initialize the price delta controller.
 
         :param max_delta_c: Maximum temperature swing permitted by comfort (e.g. 2.0°C).
         :param max_horizon_hours: Maximum forward hours to plan for (default 36h: remaining today + tomorrow).
+        :param spread_gate_threshold: Minimum price spread (SEK/kWh) for 100% full swing (dampens flat days).
         """
         self.max_delta_c: float = max_delta_c
         self.max_horizon_hours: int = max_horizon_hours
+        self.spread_gate_threshold: float = spread_gate_threshold
         self._schedule: Dict[datetime, float] = {}
         self._schedule_slots: List[Dict[str, Any]] = []
         self._last_plan_time: Optional[datetime] = None
@@ -67,6 +74,8 @@ class PriceDeltaController:
             "p_min": 0.0,
             "p_max": 0.0,
             "savings_potential": 0.0,
+            "spread_gate": 1.0,
+            "volatility_factor": 0.0,
             "horizon_hours": 0.0,
             "net_degree_hours": 0.0,
         }
@@ -76,16 +85,17 @@ class PriceDeltaController:
         slots: List[PriceSlot],
         now: datetime,
         force_recalculate: bool = False,
-    ) -> None:
+    ) -> bool:
         """
         Update the inverted price schedule if new prices are available.
 
         Only rebuilds when the available price horizon changes (e.g. tomorrow's
         prices published around 13:00) or force_recalculate is True.
+        Returns True if a new plan was computed, False otherwise.
         """
         if not slots:
             _LOGGER.debug("PriceDeltaController: no price slots provided")
-            return
+            return False
 
         # Ensure sorted by start time
         sorted_slots = sorted(slots, key=lambda s: s.start)
@@ -105,11 +115,11 @@ class PriceDeltaController:
         ]
         if not active_slots:
             _LOGGER.debug("PriceDeltaController: no current or future slots found")
-            return
+            return False
 
         horizon_key = f"{active_slots[0].start.isoformat()}_{active_slots[-1].start.isoformat()}_{len(active_slots)}"
         if not force_recalculate and horizon_key == self._last_horizon_key:
-            return  # Active plan remains unchanged
+            return False  # Active plan remains unchanged
 
         prices = [s.price for s in active_slots]
         p_avg = sum(prices) / len(prices)
@@ -117,19 +127,27 @@ class PriceDeltaController:
         p_max = max(prices)
         spread = p_max - p_min
 
-        # Savings potential sigma: relative difference between max and min price
-        sigma = (spread / p_max) if p_max > 0 else 0.0
+        # Savings potential sigma: relative difference between max and min price, clamped to [0.0, 1.0]
+        sigma = min(1.0, max(0.0, spread / p_max)) if p_max > 0 else 0.0
+
+        # Absolute spread gate: dampens swings on flat days where spread is under threshold
+        spread_gate = (
+            min(1.0, max(0.0, spread / self.spread_gate_threshold))
+            if self.spread_gate_threshold > 0
+            else 1.0
+        )
+        volatility_factor = sigma * spread_gate
 
         # Maximum deviation from the mean across the horizon
         d_max = max(p_avg - p_min, p_max - p_avg)
 
-        # Build schedule: delta_i = max_delta_c * sigma * (p_avg - p_i) / d_max
+        # Build schedule: delta_i = max_delta_c * volatility_factor * (p_avg - p_i) / d_max
         new_schedule: Dict[datetime, float] = {}
         schedule_list: List[Dict[str, Any]] = []
 
         for s in active_slots:
-            if d_max > 1e-6 and sigma > 0:
-                delta = self.max_delta_c * sigma * (p_avg - s.price) / d_max
+            if d_max > 1e-6 and volatility_factor > 0:
+                delta = self.max_delta_c * volatility_factor * (p_avg - s.price) / d_max
             else:
                 delta = 0.0
             rounded_delta = round(delta, 2)
@@ -153,6 +171,8 @@ class PriceDeltaController:
             "p_min": round(p_min, 3),
             "p_max": round(p_max, 3),
             "savings_potential": round(sigma, 3),
+            "spread_gate": round(spread_gate, 3),
+            "volatility_factor": round(volatility_factor, 3),
             "horizon_hours": round(
                 len(active_slots) * (slot_duration.total_seconds() / 3600.0), 1
             ),
@@ -170,6 +190,7 @@ class PriceDeltaController:
             sigma * 100,
             net_dh,
         )
+        return True
 
     def get_delta(self, now: datetime, current_price: Optional[float] = None) -> PriceDeltaResult:
         """
