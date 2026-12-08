@@ -73,6 +73,8 @@ from .settings import (
     PREHEAT_HEADROOM_BY_AGGRESSIVENESS,
     PREHEAT_ON_MISSING_FORECAST,
     PRICE_LOOKAHEAD_HOURS,
+    PRICE_MAX_SAVINGS_THRESHOLD,
+    PRICE_MIN_SAVINGS_THRESHOLD,
     PRICE_SPREAD_GATE_THRESHOLD,
     RAMP_OUT_FACTOR,
     RAMP_MAX_MINUTES,
@@ -176,6 +178,8 @@ class PumpSteerSensor(RestoreEntity):
             max_delta_c=DEFAULT_MAX_PRICE_DELTA_C,
             max_horizon_hours=MAX_HORIZON_HOURS,
             spread_gate_threshold=PRICE_SPREAD_GATE_THRESHOLD,
+            min_savings_threshold=PRICE_MIN_SAVINGS_THRESHOLD,
+            max_savings_threshold=PRICE_MAX_SAVINGS_THRESHOLD,
         )
         self._forecast_delta_ctrl = ForecastDeltaController(
             gain=DEFAULT_FORECAST_DELTA_GAIN,
@@ -1257,7 +1261,23 @@ class PumpSteerSensor(RestoreEntity):
         )
         # Aggressiveness (1-5) scales max delta (level 3 = 100%, 1 = 33%, 5 = 167%)
         price_scale = (aggressiveness / 3.0) * max_price_delta
+
+        min_savings_pct = self._helper_value_with_fallback(
+            helper_key="min_savings_threshold",
+            cfg=cfg,
+            default=PRICE_MIN_SAVINGS_THRESHOLD * 100.0,
+        )
+        max_savings_pct = self._helper_value_with_fallback(
+            helper_key="max_savings_threshold",
+            cfg=cfg,
+            default=PRICE_MAX_SAVINGS_THRESHOLD * 100.0,
+        )
+        min_savings = max(0.0, min(1.0, float(min_savings_pct) / 100.0))
+        max_savings = max(min_savings, min(1.0, float(max_savings_pct) / 100.0))
+
         self._price_delta_ctrl.max_delta_c = price_scale
+        self._price_delta_ctrl.min_savings_threshold = min_savings
+        self._price_delta_ctrl.max_savings_threshold = max_savings
 
         # Convert _price_plan slots into PriceSlot objects
         if self._price_plan:
@@ -1278,6 +1298,9 @@ class PumpSteerSensor(RestoreEntity):
                     avg=self._price_delta_ctrl._stats["p_avg"],
                     spread_pct=round(
                         self._price_delta_ctrl._stats["savings_potential"] * 100, 1
+                    ),
+                    scale_pct=round(
+                        self._price_delta_ctrl._stats["savings_scale"] * 100, 1
                     ),
                     net_dh=self._price_delta_ctrl._stats["net_degree_hours"],
                 )
@@ -1351,6 +1374,13 @@ class PumpSteerSensor(RestoreEntity):
                 "price_max": p_res.p_max,
                 "savings_potential_pct": round(
                     p_res.savings_potential * 100, 1
+                ),
+                "savings_scale_pct": round(p_res.savings_scale * 100, 1),
+                "min_savings_threshold_pct": round(min_savings * 100, 1),
+                "max_savings_threshold_pct": round(max_savings * 100, 1),
+                "max_price_delta_c": round(price_scale, 2),
+                "effective_max_price_delta_c": round(
+                    p_res.effective_max_delta_c, 2
                 ),
                 "horizon_hours": p_res.horizon_hours,
                 "net_degree_hours": p_res.net_horizon_degree_hours,

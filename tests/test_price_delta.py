@@ -132,6 +132,8 @@ class TestPriceDeltaController(unittest.TestCase):
 
     def test_spread_gate_dampens_flat_days(self):
         # Very flat day: prices between 0.10 and 0.20 SEK (spread = 0.10 SEK, < 0.50 threshold)
+        # sigma = 0.50 -> savings_scale = (0.50 - 0.15) / (0.60 - 0.15) = 0.778
+        # spread_gate = 0.10 / 0.50 = 0.20 -> volatility_factor = 0.156 -> delta = 0.31C
         base_time = datetime(2026, 11, 16, 0, 0, tzinfo=timezone.utc)
         slots = [
             PriceSlot(start=base_time, price=0.10),
@@ -139,9 +141,88 @@ class TestPriceDeltaController(unittest.TestCase):
         ]
         self.controller.update_schedule(slots, now=base_time)
         res = self.controller.get_delta(base_time)
-        # Without spread gate: sigma = 50%, delta = 1.0C.
-        # With spread gate: spread_gate = 0.10 / 0.50 = 0.20, f_vol = 0.50 * 0.20 = 0.10 -> delta = 0.20C
-        self.assertLessEqual(abs(res.delta_c), 0.25)
+        self.assertLessEqual(abs(res.delta_c), 0.35)
+
+    def test_below_min_savings_threshold_disables_price_delta(self):
+        # sigma = (2.20 - 2.00) / 2.20 = 9.09% < default 15% activation threshold
+        base_time = datetime(2026, 11, 16, 0, 0, tzinfo=timezone.utc)
+        slots = [
+            PriceSlot(start=base_time, price=2.00),
+            PriceSlot(start=base_time + timedelta(hours=1), price=2.20),
+        ]
+        self.controller.update_schedule(slots, now=base_time)
+        res = self.controller.get_delta(base_time)
+        self.assertEqual(res.savings_scale, 0.0)
+        self.assertEqual(res.delta_c, 0.0)
+
+    def test_above_max_savings_threshold_gives_full_swing(self):
+        # sigma = (3.00 - 1.00) / 3.00 = 66.7% >= 60% max_savings_threshold, spread = 2.0 >= 0.50
+        base_time = datetime(2026, 11, 16, 0, 0, tzinfo=timezone.utc)
+        slots = [
+            PriceSlot(start=base_time, price=1.00),
+            PriceSlot(start=base_time + timedelta(hours=1), price=3.00),
+        ]
+        self.controller.update_schedule(slots, now=base_time)
+        res_cheap = self.controller.get_delta(base_time)
+        res_peak = self.controller.get_delta(base_time + timedelta(hours=1))
+        self.assertAlmostEqual(res_cheap.savings_scale, 1.0)
+        self.assertAlmostEqual(res_cheap.effective_max_delta_c, 2.0)
+        self.assertAlmostEqual(res_cheap.delta_c, 2.0)
+        self.assertAlmostEqual(res_peak.delta_c, -2.0)
+
+    def test_linear_ramp_between_min_and_max_thresholds(self):
+        # Custom band: min=20%, max=60%. Set sigma = 40% (midpoint -> savings_scale = 0.50)
+        # spread = 2.0 - 1.2 = 0.80 >= 0.50 -> spread_gate = 1.0
+        ctrl = PriceDeltaController(
+            max_delta_c=3.0,
+            min_savings_threshold=0.20,
+            max_savings_threshold=0.60,
+        )
+        base_time = datetime(2026, 11, 16, 0, 0, tzinfo=timezone.utc)
+        slots = [
+            PriceSlot(start=base_time, price=1.20),
+            PriceSlot(start=base_time + timedelta(hours=1), price=2.00),
+        ]
+        ctrl.update_schedule(slots, now=base_time)
+        res = ctrl.get_delta(base_time)
+        self.assertAlmostEqual(res.savings_potential, 0.40)
+        self.assertAlmostEqual(res.savings_scale, 0.50)
+        self.assertAlmostEqual(res.delta_c, 1.50)
+
+    def test_equal_thresholds_act_as_step_function(self):
+        ctrl = PriceDeltaController(
+            max_delta_c=2.0,
+            min_savings_threshold=0.25,
+            max_savings_threshold=0.25,
+        )
+        base_time = datetime(2026, 11, 16, 0, 0, tzinfo=timezone.utc)
+        # sigma = (2.00 - 1.40) / 2.00 = 0.30 >= 0.25 -> full 1.0
+        slots = [
+            PriceSlot(start=base_time, price=1.40),
+            PriceSlot(start=base_time + timedelta(hours=1), price=2.00),
+        ]
+        ctrl.update_schedule(slots, now=base_time)
+        res = ctrl.get_delta(base_time)
+        self.assertAlmostEqual(res.savings_scale, 1.0)
+        self.assertAlmostEqual(res.delta_c, 2.0)
+
+    def test_recalculates_immediately_when_thresholds_change(self):
+        base_time = datetime(2026, 11, 16, 0, 0, tzinfo=timezone.utc)
+        # sigma = (2.0 - 1.5) / 2.0 = 25%
+        slots = [
+            PriceSlot(start=base_time, price=1.50),
+            PriceSlot(start=base_time + timedelta(hours=1), price=2.00),
+        ]
+        self.controller.update_schedule(slots, now=base_time)
+        res_before = self.controller.get_delta(base_time)
+        self.assertGreater(res_before.delta_c, 0.0)
+
+        # Raise min_savings_threshold above 25% on the exact same horizon
+        self.controller.min_savings_threshold = 0.30
+        rebuilt = self.controller.update_schedule(slots, now=base_time)
+        self.assertTrue(rebuilt)
+        res_after = self.controller.get_delta(base_time)
+        self.assertEqual(res_after.delta_c, 0.0)
 
 
 if __name__ == "__main__":

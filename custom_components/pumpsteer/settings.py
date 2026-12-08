@@ -191,6 +191,8 @@ USE_THREE_DELTAS_CONTROL: Final[bool] = True
 DEFAULT_MAX_PRICE_DELTA_C: Final[float] = 2.0  # Max ±°C swing commanded by electricity price
 MAX_HORIZON_HOURS: Final[int] = 36             # Rolling horizon (remaining today + tomorrow)
 PRICE_SPREAD_GATE_THRESHOLD: Final[float] = 0.50 # Min SEK/kWh price spread for full swing (dampens flat days)
+PRICE_MIN_SAVINGS_THRESHOLD: Final[float] = 0.15 # Min savings potential (15%) to activate price delta
+PRICE_MAX_SAVINGS_THRESHOLD: Final[float] = 0.60 # Savings potential (60%) for 100% aggressiveness swing
 
 # --- Delta 2: Weather Forecast Delta (Preheat before drops, precool before rises) ---
 DEFAULT_FORECAST_DELTA_GAIN: Final[float] = 0.25 # °C delta per °C outdoor temperature gradient

@@ -91,6 +91,54 @@ class TestSensorThreeDeltas(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mode, "braking")
         self.assertEqual(attrs["pi_mode"], "deadband_quiet")
 
+    async def test_savings_thresholds_disable_and_max_out_price_delta(self):
+        now = datetime(2026, 11, 16, 2, 0, tzinfo=timezone.utc)
+        # sigma = (2.5 - 2.0) / 2.5 = 20%
+        self.sensor._price_plan = [
+            {"start": (now + timedelta(hours=i)).isoformat(), "price": 2.0 if i < 6 else 2.5}
+            for i in range(24)
+        ]
+        self.sensor._current_price = 2.0
+
+        # Case 1: min_savings_threshold = 25% -> 20% is below threshold -> delta_price = 0.0
+        await self.sensor._update_three_deltas(
+            indoor=19.8,
+            target=20.0,
+            outdoor=5.0,
+            current_cat="cheap",
+            aggressiveness=5,
+            comfort_floor=17.0,
+            forecast_temps=[5.0] * 12,
+            now=now,
+            cfg={"min_savings_threshold": 25.0, "max_savings_threshold": 50.0},
+            holiday=False,
+        )
+        _, _, attrs_off, _ = self.sensor._set_state.call_args[0]
+        self.assertEqual(attrs_off["delta_price_c"], 0.0)
+        self.assertEqual(attrs_off["savings_scale_pct"], 0.0)
+        self.assertEqual(attrs_off["min_savings_threshold_pct"], 25.0)
+
+        # Case 2: max_savings_threshold = 20% -> 20% hits 100% scale of aggressiveness=5!
+        self.sensor._set_state.reset_mock()
+        await self.sensor._update_three_deltas(
+            indoor=19.8,
+            target=20.0,
+            outdoor=5.0,
+            current_cat="cheap",
+            aggressiveness=5,
+            comfort_floor=17.0,
+            forecast_temps=[5.0] * 12,
+            now=now,
+            cfg={"min_savings_threshold": 10.0, "max_savings_threshold": 20.0},
+            holiday=False,
+        )
+        _, _, attrs_full, _ = self.sensor._set_state.call_args[0]
+        self.assertAlmostEqual(attrs_full["savings_scale_pct"], 100.0)
+        # aggressiveness=5 -> max_price_delta_c = (5/3)*2.0 = 3.33
+        self.assertAlmostEqual(attrs_full["max_price_delta_c"], 3.33, places=2)
+        self.assertAlmostEqual(attrs_full["effective_max_price_delta_c"], 3.33, places=2)
+        self.assertGreater(attrs_full["delta_price_c"], 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

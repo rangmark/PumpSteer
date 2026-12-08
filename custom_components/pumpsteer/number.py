@@ -16,6 +16,10 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import StateType
 
 from .const import DOMAIN
+from .settings import (
+    PRICE_MAX_SAVINGS_THRESHOLD,
+    PRICE_MIN_SAVINGS_THRESHOLD,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,6 +63,26 @@ NUMBER_ENTITIES: tuple[NumberEntityDescription, ...] = (
         native_step=0.5,
         mode=NumberMode.SLIDER,
     ),
+    NumberEntityDescription(
+        key="min_savings_threshold",
+        name="Min Savings Threshold",
+        icon="mdi:percent-outline",
+        native_min_value=0.0,
+        native_max_value=95.0,
+        native_step=1.0,
+        native_unit_of_measurement="%",
+        mode=NumberMode.SLIDER,
+    ),
+    NumberEntityDescription(
+        key="max_savings_threshold",
+        name="Max Savings Threshold",
+        icon="mdi:percent-box-outline",
+        native_min_value=5.0,
+        native_max_value=100.0,
+        native_step=1.0,
+        native_unit_of_measurement="%",
+        mode=NumberMode.SLIDER,
+    ),
 )
 
 DEFAULT_VALUES: dict[str, float] = {
@@ -66,6 +90,8 @@ DEFAULT_VALUES: dict[str, float] = {
     "summer_threshold": 17.0,
     "aggressiveness": 3.0,
     "house_inertia": 2.0,
+    "min_savings_threshold": round(PRICE_MIN_SAVINGS_THRESHOLD * 100.0, 1),
+    "max_savings_threshold": round(PRICE_MAX_SAVINGS_THRESHOLD * 100.0, 1),
 }
 
 
@@ -143,6 +169,22 @@ class PumpSteerNumberEntity(RestoreNumber, NumberEntity):
                 "low_range": "0.5-2.0 lightweight house, reacts quickly",
                 "mid_range": "2.0-4.0 typical house",
                 "high_range": "4.0-10.0 heavy house, slow to heat/cool",
+            }
+
+        if self.entity_description.key == "min_savings_threshold":
+            return {
+                "description": (
+                    "Minimum savings potential (%) required to activate price delta; "
+                    "periods below this threshold stay at 0°C price delta."
+                ),
+            }
+
+        if self.entity_description.key == "max_savings_threshold":
+            return {
+                "description": (
+                    "Savings potential (%) at which 100% of the aggressiveness-scaled "
+                    "price swing is reached."
+                ),
             }
 
         return {}
